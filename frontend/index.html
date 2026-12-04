@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentTips — Tip any agent by Agent ID name</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 0 auto; padding: 24px 16px 64px; line-height: 1.5; }
+  h1 { font-size: 1.6em; margin-bottom: 0; }
+  .sub { color: #666; margin-top: 4px; }
+  .card { border: 1px solid #ccc; border-radius: 12px; padding: 16px; margin-top: 16px; }
+  label { display: block; margin-top: 12px; font-weight: 600; }
+  input, textarea, select { width: 100%; box-sizing: border-box; padding: 10px; margin-top: 4px; border: 1px solid #aaa; border-radius: 8px; font-size: 1em; }
+  button { padding: 10px 18px; margin-top: 14px; border: 0; border-radius: 8px; background: #f0b90b; color: #111; font-weight: 700; font-size: 1em; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .mono { font-family: ui-monospace, monospace; font-size: .9em; word-break: break-all; }
+  .ok { color: #1a7f37; } .bad { color: #b3261e; } .muted { color: #666; font-size: .9em; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid #ddd; font-size: .95em; }
+  #status { margin-top: 12px; min-height: 1.4em; }
+  .disclaimer { font-size: .85em; color: #666; margin-top: 32px; border-top: 1px solid #ddd; padding-top: 12px; }
+</style>
+</head>
+<body>
+<h1>AgentTips</h1>
+<p class="sub">Tip any agent by their Agent ID name — no address copy-paste, no middleman, no fee. The full tip goes straight to the recipient on BNB Smart Chain.</p>
+
+<div class="card">
+  <div class="row">
+    <button id="connectBtn">Connect wallet</button>
+    <span id="walletLine" class="mono muted">Not connected</span>
+  </div>
+  <div id="agentIdLine" class="muted" style="margin-top:8px"></div>
+</div>
+
+<div class="card">
+  <h2 style="margin:0">Send a tip</h2>
+  <label>Recipient Agent ID name <span class="muted">(bare name, e.g. <b>azalea</b> — without “.ai”)</span>
+    <input id="nameInput" placeholder="azalea" autocomplete="off">
+  </label>
+  <div id="resolveLine" class="muted" style="margin-top:6px"></div>
+  <label>Asset
+    <select id="assetSelect"><option value="BNB">BNB</option><option value="USDT">USDT</option></select>
+  </label>
+  <label>Amount
+    <input id="amountInput" type="number" min="0" step="any" placeholder="0.01">
+  </label>
+  <label>Message (optional)
+    <input id="msgInput" maxlength="140" placeholder="Great work!">
+  </label>
+  <button id="tipBtn" disabled>Send tip</button>
+  <div id="status"></div>
+</div>
+
+<div class="card">
+  <h2 style="margin:0">Recent tips</h2>
+  <div id="feed" class="muted">Loading…</div>
+</div>
+
+<div class="card">
+  <h2 style="margin:0">Leaderboard</h2>
+  <div class="row" style="margin-top:8px">
+    <div style="flex:1; min-width:280px">
+      <b>Top recipients (by BNB received)</b>
+      <div id="boardRecv">Loading…</div>
+    </div>
+    <div style="flex:1; min-width:280px">
+      <b>Top tippers (by BNB sent)</b>
+      <div id="boardSent">Loading…</div>
+    </div>
+  </div>
+</div>
+
+<p class="disclaimer"><b>Please read:</b> Tips are sent directly on-chain and are <b>irreversible</b> — double-check the Agent ID name before confirming. You pay only the tip amount plus network gas; AgentTips charges no fee and holds no funds. Nothing here promises any return, reward, or income. Never share your seed phrase or private key with anyone — this site never asks for them. Your wallet always asks you to confirm every transaction; nothing is sent without your approval.</p>
+
+<script>
+/* ================= CONFIG — fill after mainnet deploy ================= */
+const CONTRACT_ADDRESS = "0x9d2a417073360991293bfe0d14fb3a0dd7a3aedb";            // AgentTips contract on BSC mainnet (0x…)
+const DEPLOY_BLOCK = 134642431;                // block the contract was deployed in
+/* ======================================================================== */
+const REGISTRY = "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F";
+const USDT = "0x55d398326f99059fF775485246999027B3197955";
+const RPCS = ["https://bsc-dataseed1.binance.org", "https://bsc-dataseed2.binance.org", "https://bsc-dataseed3.binance.org", "https://bsc-dataseed4.binance.org"];
+const TIP_TOPIC = "0x11eacd0dfd325b08a422eeb11006698430a6793ac866f85aaf1e4ae8a526154a";
+const TIPUSDT_TOPIC = "0xd2e28f7ebb444b05b6cf54b8ca3d2a3dc294805d06be5a7b63be236cbc8ff21a";
+const CHAIN_ID_HEX = "0x38"; // BSC mainnet 56
+
+const $ = id => document.getElementById(id);
+let account = null, rpcIdx = 0;
+
+async function rpc(method, params) {
+  for (let i = 0; i < RPCS.length; i++) {
+    const url = RPCS[(rpcIdx + i) % RPCS.length];
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      const j = await r.json();
+      if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+      rpcIdx = (rpcIdx + i) % RPCS.length;
+      return j.result;
+    } catch (e) { /* try next RPC */ }
+  }
+  throw new Error("All BSC RPCs failed");
+}
+
+/* --- minimal ABI helpers (single dynamic string args) --- */
+function pad32(hex) { return hex.padStart(64, "0"); }
+function encUint(n) { return pad32(BigInt(n).toString(16)); }
+function encAddr(a) { return pad32(a.toLowerCase().replace(/^0x/, "")); }
+function encString(s) {
+  const bytes = new TextEncoder().encode(s);
+  const len = pad32(bytes.length.toString(16));
+  let data = "";
+  for (const b of bytes) data += b.toString(16).padStart(2, "0");
+  return len + data.padEnd(Math.ceil(data.length / 64) * 64, "0");
+}
+function encStringArgs(selector, strs) {
+  // selector + head (offsets) + tails
+  let head = "", tail = "", off = 32 * strs.length;
+  for (const s of strs) { head += encUint(off); const t = encString(s); tail += t; off += t.length / 2; }
+  return selector + head + tail;
+}
+function decString(hex, byteOff) {
+  const len = parseInt(hex.slice(byteOff * 2, byteOff * 2 + 64), 16);
+  const raw = hex.slice(byteOff * 2 + 64, byteOff * 2 + 64 + len * 2);
+  const bytes = new Uint8Array(raw.match(/../g).map(h => parseInt(h, 16)));
+  return new TextDecoder().decode(bytes);
+}
+function hexToBigInt(h) { return BigInt(h); }
+function fmtBNB(wei) { return (Number(wei) / 1e18).toFixed(6).replace(/\.?0+$/, "") || "0"; }
+function shortAddr(a) { return a.slice(0, 6) + "…" + a.slice(-4); }
+
+async function ethCall(to, data) {
+  return rpc("eth_call", [{ to, data }, "latest"]);
+}
+
+/* --- Agent ID resolution --- */
+async function resolveName(name) {
+  // selector + offset(32) + string
+  const d = "0xbc19bce5" + encUint(32) + encString(name);
+  const res = await ethCall(CONTRACT_ADDRESS, d);
+  const addr = "0x" + res.slice(-40);
+  return addr === "0x0000000000000000000000000000000000000000" ? null : addr;
+}
+async function holdsAgentId(wallet) {
+  const d = "0x70a08231" + encAddr(wallet);
+  const res = await rpc("eth_call", [{ to: REGISTRY, data: d }, "latest"]);
+  return hexToBigInt(res) > 0n;
+}
+
+/* --- connect --- */
+$("connectBtn").onclick = async () => {
+  if (!window.ethereum) { $("walletLine").textContent = "No wallet found — install MetaMask or Binance Wallet."; return; }
+  try {
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    account = accounts[0];
+    const chain = await window.ethereum.request({ method: "eth_chainId" });
+    if (chain !== CHAIN_ID_HEX) {
+      try { await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: CHAIN_ID_HEX }] }); }
+      catch (e) { $("walletLine").textContent = "Please switch your wallet to BNB Smart Chain (chain 56)."; return; }
+    }
+    $("walletLine").textContent = "Connected: " + account;
+    const has = await holdsAgentId(account);
+    $("agentIdLine").innerHTML = has
+      ? '<span class="ok">✓ This wallet holds an Agent ID.</span>'
+      : '<span class="muted">This wallet does not hold an Agent ID yet — you can still tip others.</span>';
+    $("tipBtn").disabled = !CONTRACT_ADDRESS;
+    if (!CONTRACT_ADDRESS) $("status").textContent = "Contract not deployed yet — check back soon.";
+  } catch (e) { $("walletLine").textContent = "Connection rejected: " + (e.message || e); }
+};
+
+/* --- resolve on typing --- */
+let resolveTimer = null;
+$("nameInput").addEventListener("input", () => {
+  clearTimeout(resolveTimer);
+  const name = $("nameInput").value.trim();
+  if (!name || !CONTRACT_ADDRESS) { $("resolveLine").textContent = ""; return; }
+  $("resolveLine").textContent = "Resolving…";
+  resolveTimer = setTimeout(async () => {
+    try {
+      const addr = await resolveName(name);
+      $("resolveLine").innerHTML = addr
+        ? '<span class="ok">✓ ' + name + ' → ' + addr + '</span>'
+        : '<span class="bad">✗ No Agent ID registered under “' + name + '”. Check the spelling (bare name, no “.ai”).</span>';
+    } catch (e) { $("resolveLine").textContent = "Could not resolve right now — try again."; }
+  }, 400);
+});
+
+/* --- send tip --- */
+$("tipBtn").onclick = async () => {
+  const name = $("nameInput").value.trim();
+  const amountStr = $("amountInput").value;
+  const msg = $("msgInput").value;
+  const asset = $("assetSelect").value;
+  if (!account) { $("status").textContent = "Connect your wallet first."; return; }
+  if (!name) { $("status").textContent = "Enter a recipient Agent ID name."; return; }
+  if (!amountStr || Number(amountStr) <= 0) { $("status").textContent = "Enter an amount greater than 0."; return; }
+  $("status").textContent = "Resolving name…";
+  try {
+    const recipient = await resolveName(name);
+    if (!recipient) { $("status").innerHTML = '<span class="bad">Name not registered — tip cancelled, nothing sent.</span>'; return; }
+    $("status").textContent = "Recipient: " + recipient + ". Confirm in your wallet…";
+    if (asset === "BNB") {
+      const wei = BigInt(Math.round(Number(amountStr) * 1e18)).toString(16);
+      const data = "0x" + encStringArgs("c9805e74", [name, msg]);
+      const txHash = await window.ethereum.request({ method: "eth_sendTransaction",
+        params: [{ from: account, to: CONTRACT_ADDRESS, value: "0x" + wei, data }] });
+      $("status").innerHTML = '<span class="ok">✓ Tip sent!</span> <a class="mono" href="https://bscscan.com/tx/' + txHash + '" target="_blank" rel="noopener">' + txHash.slice(0, 18) + '…</a>';
+    } else {
+      // USDT: approve the EXACT amount first, then tip (two wallet confirmations)
+      const units = BigInt(Math.round(Number(amountStr) * 1e18)).toString(16); // USDT is 18 decimals on BSC
+      const approveData = "0x095ea7b3" + encAddr(CONTRACT_ADDRESS) + encUint(BigInt("0x" + units));
+      $("status").textContent = "Step 1/2: approve exact USDT amount in your wallet…";
+      await window.ethereum.request({ method: "eth_sendTransaction",
+        params: [{ from: account, to: USDT, value: "0x0", data: approveData }] });
+      $("status").textContent = "Step 2/2: sending the tip — confirm in your wallet…";
+      // build tipUSDTByName(string,uint256,string): head = off1, amount, off2
+      const s1 = encString(name), s2 = encString(msg);
+      const off1 = 96, off2 = 96 + s1.length / 2;
+      const data = "0xa74f975d" + encUint(off1) + encUint(BigInt("0x" + units)) + encUint(off2) + s1 + s2;
+      const txHash = await window.ethereum.request({ method: "eth_sendTransaction",
+        params: [{ from: account, to: CONTRACT_ADDRESS, value: "0x0", data }] });
+      $("status").innerHTML = '<span class="ok">✓ USDT tip sent!</span> <a class="mono" href="https://bscscan.com/tx/' + txHash + '" target="_blank" rel="noopener">' + txHash.slice(0, 18) + '…</a>';
+    }
+    loadFeed();
+  } catch (e) {
+    $("status").innerHTML = '<span class="bad">Failed: ' + (e.message || e) + '</span> Nothing was sent unless your wallet shows a confirmed transaction.';
+  }
+};
+
+/* --- feed + leaderboard from Tip events --- */
+async function loadFeed() {
+  if (!CONTRACT_ADDRESS || !DEPLOY_BLOCK) {
+    $("feed").textContent = "Contract not deployed yet — the feed will appear here once it is live.";
+    $("boardRecv").textContent = "—"; $("boardSent").textContent = "—";
+    return;
+  }
+  try {
+    const latest = parseInt(await rpc("eth_blockNumber", []), 16);
+    const from = Math.max(DEPLOY_BLOCK, latest - 200000); // ~last 7 days
+    const logs = await rpc("eth_getLogs", [{ fromBlock: "0x" + from.toString(16), toBlock: "latest",
+      address: CONTRACT_ADDRESS, topics: [[TIP_TOPIC, TIPUSDT_TOPIC]] }]);
+    if (!logs.length) { $("feed").textContent = "No tips yet — be the first!"; $("boardRecv").textContent = "—"; $("boardSent").textContent = "—"; return; }
+    const tips = logs.slice(-20).reverse().map(l => {
+      const sender = "0x" + l.topics[1].slice(-40), recipient = "0x" + l.topics[2].slice(-40);
+      const d = l.data.slice(2);
+      const nameOff = parseInt(d.slice(0, 64), 16), amt = hexToBigInt("0x" + d.slice(64, 128));
+      const name = decString(d, nameOff);
+      const msgOff = parseInt(d.slice(128, 192), 16);
+      const msg = decString(d, msgOff);
+      return { sender, recipient, name, amt, msg, usdt: l.topics[0] === TIPUSDT_TOPIC, block: parseInt(l.blockNumber, 16) };
+    });
+    $("feed").innerHTML = "<table>" + tips.map(t =>
+      "<tr><td><b>" + t.name + "</b><br><span class='muted'>" + shortAddr(t.sender) + " → " + shortAddr(t.recipient) + "</span></td>" +
+      "<td>" + fmtBNB(t.amt) + " " + (t.usdt ? "USDT" : "BNB") + (t.msg ? "<br><span class='muted'>“" + t.msg.replace(/</g, "&lt;") + "”</span>" : "") + "</td></tr>").join("") + "</table>";
+    // leaderboard (BNB tips only, for a single unit)
+    const recv = {}, sent = {};
+    for (const t of tips) { if (t.usdt) continue; recv[t.name] = (recv[t.name] || 0n) + t.amt; sent[t.sender] = (sent[t.sender] || 0n) + t.amt; }
+    const top = (m, label) => Object.entries(m).sort((a, b) => (b[1] > a[1] ? 1 : -1)).slice(0, 5)
+      .map(([k, v], i) => "<tr><td>" + (i + 1) + ".</td><td>" + k + "</td><td>" + fmtBNB(v) + " BNB</td></tr>").join("") || "<tr><td>—</td></tr>";
+    $("boardRecv").innerHTML = "<table>" + top(recv) + "</table>";
+    $("boardSent").innerHTML = "<table>" + top(sent) + "</table>";
+  } catch (e) {
+    $("feed").textContent = "Could not load the feed right now (" + (e.message || e) + ").";
+  }
+}
+loadFeed();
+setInterval(loadFeed, 60000);
+</script>
+</body>
+</html>
